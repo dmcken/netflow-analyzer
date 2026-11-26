@@ -12,3 +12,7 @@ goflow2/archiver/target/
 goflow2/parquet-datalake/target/
 goflow2/flow-api/target/
 goflow2/flow-api/data/ip2asn-combined.tsv.gz
+
+# Runtime output / manual backups next to the archive script
+goflow2/parquet-datalake/scripts/*.log
+goflow2/parquet-datalake/scripts/*.bak-*
