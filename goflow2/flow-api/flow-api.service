@@ -1,17 +1,24 @@
 [Unit]
 Description=Read-only HTTP API for the Parquet flow archive
-After=network.target
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/netflow
 
 [Service]
 Type=simple
 User=airlink
+# tracing_subscriber::fmt::init() only logs errors unless RUST_LOG is set.
+Environment=RUST_LOG=info
+WorkingDirectory=/home/airlink/flow-api
 ExecStart=/home/airlink/flow-api/flow-api \
     --data-dir /mnt/netflow/airlink-logs/parquet \
     --listen-addr 0.0.0.0:8090 \
     --ip2asn-path /home/airlink/flow-api/data/ip2asn-combined.tsv.gz \
     --override-path /home/airlink/flow-api/data/override.yaml
-Restart=on-failure
+Restart=always
 RestartSec=5
+# DataFusion opens many of the ~10k parquet files a query spans.
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

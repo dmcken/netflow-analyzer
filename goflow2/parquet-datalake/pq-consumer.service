@@ -1,20 +1,27 @@
 [Unit]
 Description=goflow2 FIFO -> Parquet data lake consumer
-After=docker.service
+# Start before the goflow2 container (docker.service brings it up via its
+# restart policy) so a reader is already waiting on the FIFO.
+Before=docker.service
+RequiresMountsFor=/mnt/netflow
 
 [Service]
 Type=simple
 User=airlink
+# tracing_subscriber::fmt::init() only logs errors unless RUST_LOG is set.
+Environment=RUST_LOG=info
+# zstd level is left at the binary default (3), matching what production
+# has run at since the pipeline went live.
 ExecStart=/home/airlink/parquet-datalake/pq-consumer \
     --fifo /mnt/netflow/airlink-logs/fifo/goflow2.fifo \
     --output-dir /mnt/netflow/airlink-logs/parquet \
-    --flush-interval-secs 300 \
-    --zstd-level 12
-Restart=on-failure
+    --flush-interval-secs 300
+Restart=always
 RestartSec=5
 # Give a clean SIGTERM time to flush the in-progress batch before the
 # service manager escalates to SIGKILL.
-TimeoutStopSec=30
+TimeoutStopSec=60
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
