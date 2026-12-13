@@ -56,6 +56,10 @@ pub struct PacketStats {
     /// A set header or template record was inconsistent; the rest of the
     /// packet was skipped (records decoded before that point are kept).
     pub malformed: bool,
+    /// NAT event records (templates carrying natEvent, IE 230, e.g.
+    /// RouterOS "Log NAT Events"). They describe NAT bindings, not traffic,
+    /// so they are counted here and not emitted as flow records.
+    pub nat_events: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +143,8 @@ struct Template {
     /// we extract, so decoding a record never walks the other fields.
     plan: Vec<(Target, usize, usize)>,
     options: bool,
+    /// Carries natEvent (IE 230): a NAT event log record, not a flow.
+    nat_event: bool,
     learned_ns: i64,
 }
 
@@ -157,7 +163,9 @@ impl Template {
             }
             offset += f.len as usize;
         }
+        let nat_event = fields.iter().any(|f| f.ty == 230 && !f.enterprise);
         Template {
+            nat_event,
             fixed_len: fixed.then_some(offset),
             plan: if fixed { plan } else { Vec::new() },
             fields,
@@ -436,6 +444,13 @@ impl Decoder {
             return;
         };
         if t.options {
+            return;
+        }
+        if t.nat_event {
+            stats.nat_events += match t.fixed_len {
+                Some(len) if len > 0 => (body.len() / len) as u64,
+                _ => 1,
+            };
             return;
         }
         let sampler = Addr::from_ip(exporter);
@@ -855,6 +870,25 @@ mod tests {
         d.decode(&ipfix_packet(1, &[set(2, &w)]), EXPORTER, 0, &mut out).unwrap();
         let st = d.decode(&ipfix_packet(1, &[set(500, &r)]), EXPORTER, 0, &mut out).unwrap();
         assert_eq!(st.missing_template_sets, 1);
+    }
+
+    #[test]
+    fn nat_event_records_are_counted_not_emitted() {
+        // The RouterOS 7 "Log NAT Events" template.
+        let mut t = Vec::new();
+        push16(&mut t, 260);
+        push16(&mut t, 11);
+        for &(ty, len) in &[(323u16, 8u16), (4, 1), (8, 4), (12, 4), (7, 2), (11, 2), (225, 4), (226, 4), (227, 2), (228, 2), (230, 1)] {
+            push16(&mut t, ty);
+            push16(&mut t, len);
+        }
+        let data = vec![0u8; 34 * 3 + 2];
+        let pkt = ipfix_packet(1, &[set(2, &t), set(260, &data)]);
+        let mut d = Decoder::new(1800);
+        let mut out = Vec::new();
+        let st = d.decode(&pkt, EXPORTER, 0, &mut out).unwrap();
+        assert_eq!((st.records, st.nat_events, st.templates), (0, 3, 1));
+        assert!(out.is_empty());
     }
 
     #[test]

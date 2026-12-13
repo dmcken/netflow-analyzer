@@ -19,6 +19,7 @@ pub struct ExporterCounters {
     pub templates: u64,
     pub missing_template_sets: u64,
     pub decode_errors: u64,
+    pub nat_events: u64,
     pub last_seen_unix: i64,
     pub version: u16,
 }
@@ -60,6 +61,7 @@ impl Metrics {
                 c.records += s.records;
                 c.templates += s.templates;
                 c.missing_template_sets += s.missing_template_sets;
+                c.nat_events += s.nat_events;
                 c.version = s.version;
                 if s.malformed {
                     c.decode_errors += 1;
@@ -101,6 +103,13 @@ impl Metrics {
             "Packets that failed to decode or were partly malformed",
             "counter",
             &|c| c.decode_errors as i64,
+        );
+        per(
+            &mut s,
+            "flowcollector_nat_events_total",
+            "NAT event records received (not archived as flows)",
+            "counter",
+            &|c| c.nat_events as i64,
         );
         per(&mut s, "flowcollector_last_packet_unixtime", "Time of the last packet", "gauge", &|c| c.last_seen_unix);
         per(&mut s, "flowcollector_export_version", "NetFlow version last seen (9 or 10)", "gauge", &|c| c.version as i64);
