@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "volume-out-udp",
+      "description": "Customer sending a UDP flood",
+      "mode": "shadow",
+      "kind": "volume_out",
+      "window_secs": 10,
+      "threshold": 50000000,
+      "metric": "bps",
+      "protocols": [
+        17
+      ],
+      "scope_cidrs": [
+        "10.0.0.0/8"
+      ],
+      "severity": "high",
+      "cooldown_secs": 600,
+      "exclude_peer_cidrs": [
+        "172.16.0.0/12"
+      ],
+      "exclude_dst_ports": [
+        53,
+        443
+      ]
+    },
+    {
+      "id": "port-scan",
+      "description": "Customer probing many ports on one host",
+      "mode": "shadow",
+      "kind": "port_scan",
+      "window_secs": 60,
+      "threshold": 100,
+      "scope_cidrs": [
+        "10.0.0.0/8"
+      ],
+      "severity": "medium",
+      "cooldown_secs": 1800,
+      "exclude_peer_cidrs": [
+        "172.16.0.0/12"
+      ]
+    },
+    {
+      "id": "host-scan",
+      "description": "Customer probing one service across many hosts",
+      "mode": "shadow",
+      "kind": "host_scan",
+      "window_secs": 60,
+      "threshold": 200,
+      "dst_ports": [
+        22,
+        23,
+        80,
+        445,
+        2323,
+        3389,
+        5555,
+        7547,
+        8080
+      ],
+      "scope_cidrs": [
+        "10.0.0.0/8"
+      ],
+      "severity": "medium",
+      "cooldown_secs": 1800,
+      "exclude_peer_cidrs": [
+        "172.16.0.0/12"
+      ]
+    },
+    {
+      "id": "volume-in",
+      "description": "Customer receiving a flood (DDoS against us)",
+      "mode": "shadow",
+      "kind": "volume_in",
+      "window_secs": 10,
+      "threshold": 500000000,
+      "metric": "bps",
+      "scope_cidrs": [
+        "10.0.0.0/8"
+      ],
+      "severity": "high",
+      "cooldown_secs": 600
+    },
+    {
+      "id": "fan-in",
+      "description": "Customer contacted by many distinct sources",
+      "mode": "shadow",
+      "kind": "fan_in",
+      "window_secs": 30,
+      "threshold": 2000,
+      "scope_cidrs": [
+        "10.0.0.0/8"
+      ],
+      "severity": "medium",
+      "cooldown_secs": 1800
+    }
+  ]
+}

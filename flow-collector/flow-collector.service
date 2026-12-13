@@ -1,0 +1,30 @@
+[Unit]
+Description=flow-collector: NetFlow v9/IPFIX -> Parquet archive + real-time detector
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/netflow
+
+[Service]
+Type=simple
+User=airlink
+Environment=RUST_LOG=info
+ExecStart=/home/airlink/flow-collector/flow-collector \
+    --listen 0.0.0.0:2055 \
+    --output-dir /mnt/netflow/airlink-logs/parquet \
+    --flush-interval-secs 300 \
+    --metrics-listen 0.0.0.0:9655 \
+    --state-file /home/airlink/flow-collector/state.json \
+    --control-listen 0.0.0.0:8095 \
+    --control-token-file /home/airlink/flow-collector/control.token
+Restart=always
+RestartSec=5
+# A clean SIGTERM flushes the batch in progress; sorting and writing a full
+# 5-minute batch takes well under a minute.
+TimeoutStopSec=90
+LimitNOFILE=65536
+# Only needed for forward targets in "spoof" mode (raw IPv4 sockets).
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target
