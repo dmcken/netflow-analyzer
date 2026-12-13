@@ -32,6 +32,24 @@ It replaces goflow2 + named pipe + pq-consumer. The Parquet schema, sort order, 
   - Unlike goflow2, a wrapped 32-bit uptime is handled. IPFIX uptime-relative times use `systemInitTimeMilliseconds` (160).
 - Log lines keep pq-consumer's wording (`flushed N rows to …`, `failed to write batch: …`), so log-based alerts still match.
 
+### NAT events (optional)
+
+IPFIX NAT event records (templates containing `natEvent`, IE 230; RouterOS "Log NAT Events") are never written to the flow archive. With `--nat-output-dir DIR` they go to a separate archive with the same batching, retry and partitioning, sorted by event time and named `year=/month=/day=/nat_<min event µs>_<max event µs>.parquet`. Without it they are counted (`flowcollector_nat_events_total`) and discarded.
+
+| Column | Type | Notes |
+|---|---|---|
+| `time_received_ns` | int64 | collector receive time |
+| `event_time_ns` | int64 | `observationTime*` (322–325), else the record's flow start, else the packet header time |
+| `sampler_address` | binary | exporter |
+| `nat_event` | uint8 | IANA natEvent code (1 = create, 2 = delete, …) |
+| `proto` | uint8 | |
+| `src_addr`, `dst_addr` | binary | pre-NAT |
+| `src_port`, `dst_port` | uint16, NULL if 0 | |
+| `post_nat_src_ipv4_address`, `post_nat_dst_ipv4_address` | binary, NULL if absent | 225/226 |
+| `post_napt_src_transport_port`, `post_napt_dst_transport_port` | uint16, NULL if 0 | 227/228 |
+
+Metrics for this archive use the `flowcollector_nat_archive_` prefix instead of `flowcollector_archive_`.
+
 ## Detector
 
 Rules are evaluated per record in tumbling windows keyed on **receive time**, because records arrive up to the routers' active timeout after the flow started.

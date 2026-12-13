@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use crate::record::{Addr, FlowRecord};
+use crate::record::{Addr, FlowRecord, NatEvent};
 
 const NTP_UNIX_OFFSET_SECS: i64 = 2_208_988_800;
 const VARIABLE_LENGTH: u16 = 65535;
@@ -58,7 +58,8 @@ pub struct PacketStats {
     pub malformed: bool,
     /// NAT event records (templates carrying natEvent, IE 230, e.g.
     /// RouterOS "Log NAT Events"). They describe NAT bindings, not traffic,
-    /// so they are counted here and not emitted as flow records.
+    /// so they are never emitted as flow records; `decode_with_nat` returns
+    /// them separately.
     pub nat_events: u64,
 }
 
@@ -89,6 +90,10 @@ enum Target {
     StartDeltaMicros,
     EndDeltaMicros,
     SysInitMillis,
+    ObsSeconds,
+    ObsMillis,
+    ObsNtp,
+    NatEventCode,
 }
 
 fn target_for(version: u16, ty: u16, enterprise: bool) -> Option<Target> {
@@ -122,6 +127,10 @@ fn target_for(version: u16, ty: u16, enterprise: bool) -> Option<Target> {
         158 => Target::StartDeltaMicros,
         159 => Target::EndDeltaMicros,
         160 => Target::SysInitMillis,
+        230 => Target::NatEventCode,
+        322 => Target::ObsSeconds,
+        323 => Target::ObsMillis,
+        324 | 325 => Target::ObsNtp,
         _ => return None,
     };
     Some(t)
@@ -201,6 +210,14 @@ struct RecordTimes {
     sys_init_ms: Option<u64>,
     start: Option<i64>,
     end: Option<i64>,
+    observed: Option<i64>,
+    nat_event: Option<u8>,
+}
+
+/// Where decoded records go.
+struct Sink<'a> {
+    flows: &'a mut Vec<FlowRecord>,
+    nat: Option<&'a mut Vec<NatEvent>>,
 }
 
 pub struct Decoder {
@@ -226,7 +243,8 @@ impl Decoder {
         self.templates.retain(|_, t| t.learned_ns >= cutoff);
     }
 
-    /// Decode one UDP payload from `exporter`, appending records to `out`.
+    /// Decode one UDP payload from `exporter`, appending flow records to
+    /// `out`. NAT event records are counted in the stats but discarded.
     pub fn decode(
         &mut self,
         pkt: &[u8],
@@ -234,12 +252,25 @@ impl Decoder {
         recv_ns: i64,
         out: &mut Vec<FlowRecord>,
     ) -> Result<PacketStats, DecodeError> {
+        self.decode_with_nat(pkt, exporter, recv_ns, out, None)
+    }
+
+    /// As `decode`, also appending NAT event records to `nat` if given.
+    pub fn decode_with_nat(
+        &mut self,
+        pkt: &[u8],
+        exporter: IpAddr,
+        recv_ns: i64,
+        out: &mut Vec<FlowRecord>,
+        nat: Option<&mut Vec<NatEvent>>,
+    ) -> Result<PacketStats, DecodeError> {
         if pkt.len() < 2 {
             return Err(DecodeError::Truncated);
         }
+        let mut sink = Sink { flows: out, nat };
         match be16(pkt, 0) {
-            9 => self.decode_v9(pkt, exporter, recv_ns, out),
-            10 => self.decode_ipfix(pkt, exporter, recv_ns, out),
+            9 => self.decode_v9(pkt, exporter, recv_ns, &mut sink),
+            10 => self.decode_ipfix(pkt, exporter, recv_ns, &mut sink),
             v => Err(DecodeError::UnsupportedVersion(v)),
         }
     }
@@ -249,7 +280,7 @@ impl Decoder {
         pkt: &[u8],
         exporter: IpAddr,
         recv_ns: i64,
-        out: &mut Vec<FlowRecord>,
+        out: &mut Sink,
     ) -> Result<PacketStats, DecodeError> {
         if pkt.len() < 20 {
             return Err(DecodeError::Truncated);
@@ -334,7 +365,7 @@ impl Decoder {
         pkt: &[u8],
         exporter: IpAddr,
         recv_ns: i64,
-        out: &mut Vec<FlowRecord>,
+        out: &mut Sink,
     ) -> Result<PacketStats, DecodeError> {
         if pkt.len() < 16 {
             return Err(DecodeError::Truncated);
@@ -437,7 +468,7 @@ impl Decoder {
         time: PacketTime,
         recv_ns: i64,
         stats: &mut PacketStats,
-        out: &mut Vec<FlowRecord>,
+        out: &mut Sink,
     ) {
         let Some(t) = self.templates.get(&TemplateKey { exporter, version, domain, template_id }) else {
             stats.missing_template_sets += 1;
@@ -446,14 +477,34 @@ impl Decoder {
         if t.options {
             return;
         }
-        if t.nat_event {
-            stats.nat_events += match t.fixed_len {
-                Some(len) if len > 0 => (body.len() / len) as u64,
-                _ => 1,
-            };
-            return;
-        }
         let sampler = Addr::from_ip(exporter);
+        let nat_template = t.nat_event;
+        let mut emit = |mut r: FlowRecord, rt: &RecordTimes, stats: &mut PacketStats| {
+            if nat_template {
+                stats.nat_events += 1;
+                if let Some(nat) = out.nat.as_deref_mut() {
+                    nat.push(NatEvent {
+                        time_received_ns: r.time_received_ns,
+                        event_time_ns: rt.observed.or(rt.start).unwrap_or(time.base_secs as i64 * 1_000_000_000),
+                        sampler_address: r.sampler_address,
+                        nat_event: rt.nat_event.unwrap_or(0),
+                        proto: r.proto,
+                        src_addr: r.src_addr,
+                        dst_addr: r.dst_addr,
+                        src_port: r.src_port,
+                        dst_port: r.dst_port,
+                        post_nat_src_ipv4_address: r.post_nat_src_ipv4_address,
+                        post_nat_dst_ipv4_address: r.post_nat_dst_ipv4_address,
+                        post_napt_src_transport_port: r.post_napt_src_transport_port,
+                        post_napt_dst_transport_port: r.post_napt_dst_transport_port,
+                    });
+                }
+            } else {
+                finish_times(&mut r, rt, time);
+                out.flows.push(r);
+                stats.records += 1;
+            }
+        };
         match t.fixed_len {
             Some(0) => {}
             Some(len) => {
@@ -463,9 +514,7 @@ impl Decoder {
                     for &(target, o, l) in &t.plan {
                         apply(&mut r, &mut rt, target, &rec[o..o + l]);
                     }
-                    finish_times(&mut r, &rt, time);
-                    out.push(r);
-                    stats.records += 1;
+                    emit(r, &rt, stats);
                 }
             }
             None => {
@@ -498,9 +547,7 @@ impl Decoder {
                         }
                         o += len;
                     }
-                    finish_times(&mut r, &rt, time);
-                    out.push(r);
-                    stats.records += 1;
+                    emit(r, &rt, stats);
                 }
             }
         }
@@ -536,6 +583,10 @@ fn apply(r: &mut FlowRecord, rt: &mut RecordTimes, target: Target, v: &[u8]) {
         Target::StartDeltaMicros => rt.start = Some(-(uint(v) as i64) * 1_000 - 1),
         Target::EndDeltaMicros => rt.end = Some(-(uint(v) as i64) * 1_000 - 1),
         Target::SysInitMillis => rt.sys_init_ms = Some(uint(v)),
+        Target::ObsSeconds => rt.observed = Some(uint(v) as i64 * 1_000_000_000),
+        Target::ObsMillis => rt.observed = Some(uint(v) as i64 * 1_000_000),
+        Target::ObsNtp => rt.observed = ntp_to_ns(v),
+        Target::NatEventCode => rt.nat_event = Some(uint(v) as u8),
     }
 }
 
@@ -882,13 +933,38 @@ mod tests {
             push16(&mut t, ty);
             push16(&mut t, len);
         }
-        let data = vec![0u8; 34 * 3 + 2];
-        let pkt = ipfix_packet(1, &[set(2, &t), set(260, &data)]);
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&1_797_000_000_123u64.to_be_bytes()); // observation ms
+        rec.push(6);
+        rec.extend_from_slice(&[10, 1, 2, 3, 198, 51, 100, 7]);
+        push16(&mut rec, 51515);
+        push16(&mut rec, 443);
+        rec.extend_from_slice(&[203, 0, 113, 198, 198, 51, 100, 7]);
+        push16(&mut rec, 40000);
+        push16(&mut rec, 443);
+        rec.push(1); // NAT44 session create
+        assert_eq!(rec.len(), 34);
+        let mut data = Vec::new();
+        for _ in 0..3 {
+            data.extend_from_slice(&rec);
+        }
+        data.extend_from_slice(&[0, 0]);
+        let pkt = ipfix_packet(1_797_000_001, &[set(2, &t), set(260, &data)]);
         let mut d = Decoder::new(1800);
         let mut out = Vec::new();
         let st = d.decode(&pkt, EXPORTER, 0, &mut out).unwrap();
         assert_eq!((st.records, st.nat_events, st.templates), (0, 3, 1));
         assert!(out.is_empty());
+
+        let mut nat = Vec::new();
+        let st = d.decode_with_nat(&pkt, EXPORTER, 5, &mut out, Some(&mut nat)).unwrap();
+        assert_eq!((st.records, st.nat_events), (0, 3));
+        assert!(out.is_empty());
+        assert_eq!(nat.len(), 3);
+        let e = nat[0];
+        assert_eq!((e.time_received_ns, e.event_time_ns, e.nat_event, e.proto), (5, 1_797_000_000_123 * 1_000_000, 1, 6));
+        assert_eq!((e.src_addr.as_slice(), e.src_port, e.dst_port), (&[10u8, 1, 2, 3][..], 51515, 443));
+        assert_eq!((e.post_nat_src_ipv4_address, e.post_napt_src_transport_port), (Some([203, 0, 113, 198]), 40000));
     }
 
     #[test]

@@ -22,7 +22,9 @@ use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendErro
 use socket2::{Domain, Protocol, Socket, Type};
 
 use flow_collector::alert;
-use flow_collector::archive::{self, now_ns, Batch};
+use flow_collector::archive::{self, now_ns, Batch, Batchable, NatBatch};
+use flow_collector::metrics::ArchiveCounters;
+use flow_collector::record::NatEvent;
 use flow_collector::control;
 use flow_collector::decode::Decoder;
 use flow_collector::detect::{self, Alert, Detector, Mode, RuleSet};
@@ -50,6 +52,12 @@ struct Cli {
     /// Root of the Hive-partitioned Parquet archive
     #[arg(long)]
     output_dir: PathBuf,
+
+    /// Also archive IPFIX NAT event records (natEvent, IE 230) to Parquet
+    /// under this directory (nat_<min µs>_<max µs>.parquet). Off when unset:
+    /// NAT event records are then counted and discarded.
+    #[arg(long)]
+    nat_output_dir: Option<PathBuf>,
 
     /// Write a Parquet file every N seconds
     #[arg(long, default_value_t = 300)]
@@ -182,40 +190,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(alert_tx);
 
-    let (writer_tx, writer_rx) = bounded::<Batch>(4);
-    let writer = {
-        let (dir, lvl, maxp, retry, m) = (
-            args.output_dir.clone(),
-            args.zstd_level,
-            args.max_pending_batches,
-            Duration::from_secs(args.retry_secs),
-            metrics.clone(),
-        );
-        std::thread::Builder::new()
-            .name("parquet-writer".into())
-            .spawn(move || archive::writer_loop(writer_rx, dir, lvl, maxp, retry, m))?
+    let cfg = ArchiveCfg {
+        zstd: args.zstd_level,
+        max_pending: args.max_pending_batches,
+        retry: Duration::from_secs(args.retry_secs),
+        interval: Duration::from_secs(args.flush_interval_secs),
     };
-
-    let (archive_tx, archive_rx) = bounded::<Vec<FlowRecord>>(args.archive_queue);
-    let archiver = {
-        let (m, interval) = (metrics.clone(), Duration::from_secs(args.flush_interval_secs));
-        std::thread::Builder::new()
-            .name("archive".into())
-            .spawn(move || archive_loop(archive_rx, writer_tx, interval, m))?
+    let (archive_tx, flow_threads) =
+        spawn_archive::<Batch>("flows", args.output_dir.clone(), args.archive_queue, &cfg, metrics.flows.clone())?;
+    let (nat_tx, nat_threads) = match &args.nat_output_dir {
+        Some(dir) => {
+            let (tx, th) = spawn_archive::<NatBatch>("nat", dir.clone(), args.archive_queue, &cfg, metrics.nat.clone())?;
+            tracing::info!("archiving NAT events to {}", dir.display());
+            (Some(tx), th)
+        }
+        None => (None, Vec::new()),
     };
 
     let mut rx_handles = Vec::new();
     for i in 0..args.rx_threads.max(1) {
         let sock = udp_socket(args.listen, args.rcvbuf_bytes)?;
-        let (tx, dtx, sh, sd, age) =
-            (archive_tx.clone(), det_tx.clone(), shared.clone(), shutdown.clone(), args.template_max_age_secs);
+        let (tx, ntx, dtx, sh, sd, age) = (
+            archive_tx.clone(),
+            nat_tx.clone(),
+            det_tx.clone(),
+            shared.clone(),
+            shutdown.clone(),
+            args.template_max_age_secs,
+        );
         rx_handles.push(
             std::thread::Builder::new()
                 .name(format!("rx-{i}"))
-                .spawn(move || rx_loop(sock, tx, dtx, sh, sd, age))?,
+                .spawn(move || rx_loop(sock, tx, ntx, dtx, sh, sd, age))?,
         );
     }
     drop(archive_tx);
+    drop(nat_tx);
     drop(det_tx);
     tracing::info!("receiving on udp://{} with {} threads", args.listen, rx_handles.len());
 
@@ -224,8 +234,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("receivers stopped; flushing");
     let _ = detector.join();
-    let _ = archiver.join();
-    let _ = writer.join();
+    for h in flow_threads.into_iter().chain(nat_threads) {
+        let _ = h.join();
+    }
     tracing::info!("shut down cleanly");
     Ok(())
 }
@@ -257,6 +268,7 @@ fn canonical(ip: IpAddr) -> IpAddr {
 fn rx_loop(
     sock: UdpSocket,
     tx: Sender<Vec<FlowRecord>>,
+    nat_tx: Option<Sender<Vec<NatEvent>>>,
     det_tx: Sender<Vec<FlowRecord>>,
     shared: Arc<Shared>,
     shutdown: Arc<AtomicBool>,
@@ -266,6 +278,7 @@ fn rx_loop(
     let mut decoder = Decoder::new(template_age);
     let mut buf = vec![0u8; 65535];
     let mut last_expire = Instant::now();
+    let mut nat: Vec<NatEvent> = Vec::new();
     while !shutdown.load(Ordering::Relaxed) {
         let (n, src) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
@@ -285,11 +298,18 @@ fn rx_loop(
         }
         let exporter = canonical(src.ip());
         let mut out = Vec::with_capacity(16);
-        match decoder.decode(&buf[..n], exporter, recv_ns, &mut out) {
+        nat.clear();
+        let nat_sink = if nat_tx.is_some() { Some(&mut nat) } else { None };
+        match decoder.decode_with_nat(&buf[..n], exporter, recv_ns, &mut out, nat_sink) {
             Ok(stats) => metrics.packet(exporter, n, recv_ns / 1_000_000_000, Ok(&stats)),
             Err(e) => {
                 tracing::debug!("decode error from {exporter}: {e}");
                 metrics.packet(exporter, n, recv_ns / 1_000_000_000, Err(()));
+            }
+        }
+        if let Some(ntx) = &nat_tx {
+            if !nat.is_empty() && ntx.send(std::mem::take(&mut nat)).is_err() {
+                break;
             }
         }
         if out.is_empty() {
@@ -310,35 +330,34 @@ fn rx_loop(
     }
 }
 
-fn archive_loop(rx: Receiver<Vec<FlowRecord>>, writer_tx: Sender<Batch>, interval: Duration, metrics: Arc<Metrics>) {
-    let mut batch = Batch::new();
-    let mut last_flush = Instant::now();
-    loop {
-        let closed = match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(chunk) => {
-                for r in &chunk {
-                    if !batch.append(r) {
-                        metrics.rows_skipped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                metrics.archive_batch_rows.store(batch.rows as u64, Ordering::Relaxed);
-                false
-            }
-            Err(RecvTimeoutError::Timeout) => false,
-            Err(RecvTimeoutError::Disconnected) => true,
-        };
-        if (closed || last_flush.elapsed() >= interval) && batch.rows > 0 {
-            let full = std::mem::take(&mut batch);
-            metrics.archive_batch_rows.store(0, Ordering::Relaxed);
-            if writer_tx.send(full).is_err() {
-                tracing::error!("failed to write batch: writer thread gone");
-            }
-            last_flush = Instant::now();
-        }
-        if closed {
-            return;
-        }
-    }
+struct ArchiveCfg {
+    zstd: i32,
+    max_pending: usize,
+    retry: Duration,
+    interval: Duration,
+}
+
+/// Start the batching + Parquet writer threads for one archive; returns the
+/// sender the rx threads feed and the thread handles to join at shutdown.
+#[allow(clippy::type_complexity)]
+fn spawn_archive<B: Batchable>(
+    name: &str,
+    dir: PathBuf,
+    queue: usize,
+    cfg: &ArchiveCfg,
+    counters: Arc<ArchiveCounters>,
+) -> std::io::Result<(Sender<Vec<B::Item>>, Vec<std::thread::JoinHandle<()>>)> {
+    let (writer_tx, writer_rx) = bounded::<B>(4);
+    let (lvl, maxp, retry, m) = (cfg.zstd, cfg.max_pending, cfg.retry, counters.clone());
+    let writer = std::thread::Builder::new()
+        .name(format!("{name}-writer"))
+        .spawn(move || archive::writer_loop(writer_rx, dir, lvl, maxp, retry, m))?;
+    let (tx, rx) = bounded::<Vec<B::Item>>(queue);
+    let interval = cfg.interval;
+    let batcher = std::thread::Builder::new()
+        .name(format!("{name}-archive"))
+        .spawn(move || archive::archive_loop::<B>(rx, writer_tx, interval, counters))?;
+    Ok((tx, vec![batcher, writer]))
 }
 
 fn detector_loop(rx: Receiver<Vec<FlowRecord>>, shared: Arc<Shared>, alert_tx: Sender<Alert>, max_keys: usize) {

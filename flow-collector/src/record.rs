@@ -76,3 +76,27 @@ pub struct FlowRecord {
     pub post_napt_src_transport_port: u16,
     pub post_napt_dst_transport_port: u16,
 }
+
+/// One NAT event (IPFIX natEvent, IE 230), e.g. a CGNAT session being
+/// created or deleted. RouterOS "Log NAT Events" sends these to IPFIX
+/// targets only. Together they record exactly which private address and
+/// port held a public address and port, and when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NatEvent {
+    pub time_received_ns: i64,
+    /// observationTime* from the record; the export time if absent.
+    pub event_time_ns: i64,
+    pub sampler_address: Addr,
+    /// natEvent code as sent (RFC 8158: 1 = NAT44 session create,
+    /// 2 = NAT44 session delete; other codes are stored as-is).
+    pub nat_event: u8,
+    pub proto: u8,
+    pub src_addr: Addr,
+    pub dst_addr: Addr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub post_nat_src_ipv4_address: Option<[u8; 4]>,
+    pub post_nat_dst_ipv4_address: Option<[u8; 4]>,
+    pub post_napt_src_transport_port: u16,
+    pub post_napt_dst_transport_port: u16,
+}

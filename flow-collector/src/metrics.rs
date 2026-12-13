@@ -24,19 +24,46 @@ pub struct ExporterCounters {
     pub version: u16,
 }
 
+/// Counters for one Parquet archive (flows, or NAT events).
+#[derive(Default)]
+pub struct ArchiveCounters {
+    /// Records not archived (e.g. no src/dst address).
+    pub rows_skipped: AtomicU64,
+    pub rows_written: AtomicU64,
+    /// Rows lost after repeated write failures.
+    pub rows_dropped: AtomicU64,
+    pub batches_written: AtomicU64,
+    pub write_errors: AtomicU64,
+    pub batches_dropped: AtomicU64,
+    pub last_flush_unix: AtomicI64,
+    /// Rows waiting in the in-memory batch.
+    pub batch_rows: AtomicU64,
+}
+
+impl ArchiveCounters {
+    fn render(&self, s: &mut String, prefix: &str, what: &str) {
+        let mut g = |name: &str, help: &str, kind: &str, v: i64| {
+            let _ = writeln!(s, "# HELP {prefix}_{name} {help}\n# TYPE {prefix}_{name} {kind}\n{prefix}_{name} {v}");
+        };
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed) as i64;
+        g("rows_written_total", &format!("{what} written to Parquet"), "counter", ld(&self.rows_written));
+        g("rows_skipped_total", &format!("{what} not archived (no address)"), "counter", ld(&self.rows_skipped));
+        g("rows_dropped_total", &format!("{what} lost after repeated write failures"), "counter", ld(&self.rows_dropped));
+        g("batches_written_total", "Parquet files written", "counter", ld(&self.batches_written));
+        g("write_errors_total", "Failed Parquet write attempts", "counter", ld(&self.write_errors));
+        g("batches_dropped_total", "Batches given up on", "counter", ld(&self.batches_dropped));
+        g("batch_rows", "Rows in the batch being built", "gauge", ld(&self.batch_rows));
+        g("last_flush_unixtime", "Time of the last successful Parquet write", "gauge", self.last_flush_unix.load(Ordering::Relaxed));
+    }
+}
+
 #[derive(Default)]
 pub struct Metrics {
     exporters: Mutex<HashMap<IpAddr, ExporterCounters>>,
-    /// Records the archive skipped (no src/dst address).
-    pub rows_skipped: AtomicU64,
-    pub rows_written: AtomicU64,
-    pub rows_dropped: AtomicU64,
-    pub batches_written: AtomicU64,
-    pub batch_write_errors: AtomicU64,
-    pub batches_dropped: AtomicU64,
-    pub last_flush_unix: AtomicI64,
-    /// Rows waiting in the archive's in-memory batch.
-    pub archive_batch_rows: AtomicU64,
+    /// The flow archive.
+    pub flows: Arc<ArchiveCounters>,
+    /// The NAT event archive.
+    pub nat: Arc<ArchiveCounters>,
     // Detector and alerting.
     pub detector_records: AtomicU64,
     pub detector_dropped_chunks: AtomicU64,
@@ -107,7 +134,7 @@ impl Metrics {
         per(
             &mut s,
             "flowcollector_nat_events_total",
-            "NAT event records received (not archived as flows)",
+            "NAT event records received (archived separately, never as flows)",
             "counter",
             &|c| c.nat_events as i64,
         );
@@ -118,20 +145,8 @@ impl Metrics {
             let _ = writeln!(s, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}");
         };
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed) as i64;
-        g(&mut s, "flowcollector_archive_rows_written_total", "Rows written to Parquet", "counter", ld(&self.rows_written));
-        g(&mut s, "flowcollector_archive_rows_skipped_total", "Records not archived (no address)", "counter", ld(&self.rows_skipped));
-        g(&mut s, "flowcollector_archive_rows_dropped_total", "Rows lost after repeated write failures", "counter", ld(&self.rows_dropped));
-        g(&mut s, "flowcollector_archive_batches_written_total", "Parquet files written", "counter", ld(&self.batches_written));
-        g(&mut s, "flowcollector_archive_write_errors_total", "Failed Parquet write attempts", "counter", ld(&self.batch_write_errors));
-        g(&mut s, "flowcollector_archive_batches_dropped_total", "Batches given up on", "counter", ld(&self.batches_dropped));
-        g(&mut s, "flowcollector_archive_batch_rows", "Rows in the batch being built", "gauge", ld(&self.archive_batch_rows));
-        g(
-            &mut s,
-            "flowcollector_archive_last_flush_unixtime",
-            "Time of the last successful Parquet write",
-            "gauge",
-            self.last_flush_unix.load(Ordering::Relaxed),
-        );
+        self.flows.render(&mut s, "flowcollector_archive", "Flow records");
+        self.nat.render(&mut s, "flowcollector_nat_archive", "NAT events");
         g(&mut s, "flowcollector_detector_records_total", "Records evaluated by the detector", "counter", ld(&self.detector_records));
         g(
             &mut s,
