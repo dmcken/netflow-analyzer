@@ -34,6 +34,11 @@ ARCHIVE_ROOT="${ARCHIVE_ROOT:-/mnt/archive/parquet}"
 HIGH_WATERMARK=85   # start archiving once hot usage crosses this %
 LOW_WATERMARK=70    # stop once hot usage drops back below this %
 ARCHIVE_KEEP_DAYS="${ARCHIVE_KEEP_DAYS:-25}"       # archived days to keep, routine target
+# Age mode: when set, archive every closed day except the newest HOT_KEEP_DAYS,
+# whatever the hot disk usage. Needed for a second tree on the same disk (the
+# NAT event archive): the flow run keeps the disk under HIGH_WATERMARK, so a
+# watermark-driven run for the other tree would never move anything.
+HOT_KEEP_DAYS="${HOT_KEEP_DAYS:-}"
 ARCHIVE_PURGE_PCT="${ARCHIVE_PURGE_PCT:-85}"       # start emergency purging once archive usage crosses this %
 ARCHIVE_PURGE_TARGET_PCT="${ARCHIVE_PURGE_TARGET_PCT:-70}"  # emergency-purge until usage drops below this %
 ARCHIVE_ALERT_PCT="${ARCHIVE_ALERT_PCT:-90}"       # warn if archive usage is still this high after purging
@@ -210,9 +215,29 @@ prune_archive() {
     fi
 }
 
+archive_by_age() {
+    local days total n
+    days=$(list_archivable_days)
+    total=$(printf "%s" "$days" | grep -c . || true)
+    n=$(( total - HOT_KEEP_DAYS + 1 ))   # today is not listed, so keep N-1 closed days
+    if (( n <= 0 )); then
+        log "age mode: ${total} closed day(s), keeping ${HOT_KEEP_DAYS} hot (incl. today), nothing to do"
+        return 0
+    fi
+    printf "%s\n" "$days" | head -n "$n" | while read -r rel; do
+        archive_one_day "$rel" || true
+    done
+    log "age mode: done, hot storage at $(hot_usage_pct)%"
+}
+
 main() {
     local usage
     prune_archive
+
+    if [[ -n "$HOT_KEEP_DAYS" ]]; then
+        archive_by_age
+        return 0
+    fi
 
     usage=$(hot_usage_pct)
     log "hot storage at ${usage}% (high=${HIGH_WATERMARK}% low=${LOW_WATERMARK}%)"

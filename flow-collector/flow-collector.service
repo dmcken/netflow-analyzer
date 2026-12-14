@@ -11,6 +11,7 @@ Environment=RUST_LOG=info
 ExecStart=/home/airlink/flow-collector/flow-collector \
     --listen 0.0.0.0:2055 \
     --output-dir /mnt/netflow/airlink-logs/parquet \
+    --nat-output-dir /mnt/netflow/airlink-logs/nat \
     --flush-interval-secs 300 \
     --metrics-listen 0.0.0.0:9655 \
     --state-file /home/airlink/flow-collector/state.json \
