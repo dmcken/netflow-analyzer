@@ -42,6 +42,9 @@ HOT_KEEP_DAYS="${HOT_KEEP_DAYS:-}"
 ARCHIVE_PURGE_PCT="${ARCHIVE_PURGE_PCT:-85}"       # start emergency purging once archive usage crosses this %
 ARCHIVE_PURGE_TARGET_PCT="${ARCHIVE_PURGE_TARGET_PCT:-70}"  # emergency-purge until usage drops below this %
 ARCHIVE_ALERT_PCT="${ARCHIVE_ALERT_PCT:-90}"       # warn if archive usage is still this high after purging
+# Copy speed limit in MiB/s, 0 = unlimited. At full speed the copy saturates the
+# archive disks, and anything else stored on them slows to a crawl meanwhile.
+COPY_LIMIT_MBPS="${COPY_LIMIT_MBPS:-10}"
 LOG_TAG="archive_flow_days"
 LOCK_FILE="/tmp/archive_flow_days.lock"
 
@@ -158,7 +161,7 @@ archive_one_day() {
 
     log "archiving $rel: copying to $dst"
     mkdir -p "$(dirname "$dst")"
-    rsync -a "$src/" "$dst/"
+    rsync -a --bwlimit="${COPY_LIMIT_MBPS}m" "$src/" "$dst/"
 
     local dst_size src_count dst_count
     dst_size=$(du -sb "$dst" | cut -f1)
